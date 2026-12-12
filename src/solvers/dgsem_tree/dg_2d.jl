@@ -1,0 +1,1047 @@
+import TrixiLW: lw_volume_kernel_1!, lw_volume_kernel_2!, lw_volume_kernel_3!, lw_volume_kernel_4!
+
+using TrixiLW: fluxes, AbstractLWTimeDiscretization, eachinterface, indices2direction, index_to_start_step_2d, 
+               get_normal_direction, nvariables, alloc_for_threads, get_surface_node_vars
+
+@inline function lw_volume_kernel_1!(du, u,
+                                     t, dt, tolerances,
+                                     element, mesh::TreeMesh{2},
+                                     nonconservative_terms::False, source_terms,
+                                     equations::RHDEquations2D,
+                                     dg::DGSEM{<:Any, <:Any, <:Any,
+                                               <:Union{TrixiLW.VolumeIntegralFR{TrixiLW.LW},
+                                                       TrixiLW.VolumeIntegralFRShockCapturing{TrixiLW.LW,
+                                                                                      <:Any}}},
+                                     cache, alpha = true)
+    # true * [some floating point value] == [exactly the same floating point value]
+    # This can (hopefully) be optimized away due to constant propagation.
+    @unpack derivative_dhat, derivative_matrix = dg.basis
+    @unpack node_coordinates = cache.elements
+
+    @unpack lw_res_cache, element_cache = cache
+    @unpack cell_arrays = lw_res_cache
+
+    inv_jacobian = cache.elements.inverse_jacobian[element]
+
+    id = Threads.threadid()
+
+    F, G, ut, U, up, um, ft, gt, S = cell_arrays[id]
+
+    refresh!(arr) = fill!(arr, zero(eltype(u)))
+
+    refresh!.((ut, ft, gt))
+
+    # Calculate volume terms in one element
+    for j in eachnode(dg), i in eachnode(dg)
+        u_node = get_node_vars(u, equations, dg, i, j, element)
+
+        flux1, flux2 = fluxes(u_node, equations)
+        for ii in eachnode(dg)
+            # ut              += -lam * D * f for each variable
+            # i.e.,  ut[ii,j] += -lam * Dm[ii,i] f[i,j] (sum over i)
+            multiply_add_to_node_vars!(ut, -dt * derivative_matrix[ii, i], flux1,
+                                       equations, dg, ii, j)
+        end
+
+        for jj in eachnode(dg)
+            # C += -lam*g*Dm' for each variable
+            # C[i,jj] += -lam*g[i,j]*Dm[jj,j] (sum over j)
+            multiply_add_to_node_vars!(ut, -dt * derivative_matrix[jj, j], flux2,
+                                       equations, dg, i, jj)
+        end
+
+        set_node_vars!(F, flux1, equations, dg, i, j)
+        set_node_vars!(G, flux2, equations, dg, i, j)
+        set_node_vars!(um, u_node, equations, dg, i, j)
+        set_node_vars!(up, u_node, equations, dg, i, j)
+        set_node_vars!(U, u_node, equations, dg, i, j)
+    end
+
+    # Scale ut
+    for j in eachnode(dg), i in eachnode(dg)
+        for v in eachvariable(equations)
+            ut[v, i, j] *= inv_jacobian
+        end
+    end
+
+    # Add source term contribution to ut and some to S
+    for j in eachnode(dg), i in eachnode(dg)
+        # Add source term contribution to ut
+        x = get_node_coords(node_coordinates, equations, dg, i, j, element)
+        u_node = get_node_vars(u, equations, dg, i, j, element)
+        s_node = calc_source(u_node, x, t, source_terms, equations, dg, cache)
+        set_node_vars!(S, s_node, equations, dg, i, j)
+        multiply_add_to_node_vars!(ut, dt, s_node, equations, dg, i, j) # has no jacobian factor
+    end
+
+    for j in eachnode(dg), i in eachnode(dg)
+        ut_node = get_node_vars(ut, equations, dg, i, j)
+        multiply_add_to_node_vars!(U, 0.5, ut_node, equations, dg, i, j)
+        multiply_add_to_node_vars!(up, 1.0, ut_node, equations, dg, i, j)
+        multiply_add_to_node_vars!(um, -1.0, ut_node, equations, dg, i, j)
+
+        u_node = get_node_vars(u, equations, dg, i, j, element)
+        @views adjust!(equations, up[:, i, j], u_node, dg)
+        @views adjust!(equations, um[:, i, j], u_node, dg)
+
+        um_node = get_node_vars(um, equations, dg, i, j)
+        up_node = get_node_vars(up, equations, dg, i, j)
+        fm, gm = fluxes(um_node, equations)
+        fp, gp = fluxes(up_node, equations)
+
+        multiply_add_to_node_vars!(ft, 0.5, fp, equations, dg, i, j)
+        multiply_add_to_node_vars!(ft, -0.5, fm, equations, dg, i, j)
+        multiply_add_to_node_vars!(gt, 0.5, gp, equations, dg, i, j)
+        multiply_add_to_node_vars!(gt, -0.5, gm, equations, dg, i, j)
+
+        ft_node = get_node_vars(ft, equations, dg, i, j)
+        gt_node = get_node_vars(gt, equations, dg, i, j)
+
+        multiply_add_to_node_vars!(F, 0.5, ft_node, equations, dg, i, j)
+        multiply_add_to_node_vars!(G, 0.5, gt_node, equations, dg, i, j)
+        F_node = get_node_vars(F, equations, dg, i, j)
+        G_node = get_node_vars(G, equations, dg, i, j)
+        for ii in eachnode(dg)
+            # res              += -lam * D * F for each variable
+            # i.e.,  res[ii,j] += -lam * Dm[ii,i] F[i,j] (sum over i)U_node
+            multiply_add_to_node_vars!(du, alpha * derivative_dhat[ii, i], F_node,
+                                       equations,
+                                       dg, ii, j, element)
+        end
+
+        for jj in eachnode(dg)
+            # C += -lam*g*Dm' for each variable
+            # C[i,jj] += -lam*g[i,j]*Dm[jj,j] (sum over j)
+            multiply_add_to_node_vars!(du, alpha * derivative_dhat[jj, j], G_node,
+                                       equations,
+                                       dg, i, jj, element)
+        end
+
+        set_node_vars!(element_cache.F, F_node, equations, dg, 1, i, j, element)
+        set_node_vars!(element_cache.F, G_node, equations, dg, 2, i, j, element)
+
+        x = get_node_coords(node_coordinates, equations, dg, i, j, element)
+        st = calc_source_t_N12(up_node, um_node, x, t, dt, source_terms, equations,
+                               dg, cache)
+        multiply_add_to_node_vars!(S, 0.5, st, equations, dg, i, j)
+
+        # TODO - update to v1.8 and call with @inline
+        # Give u1_ or U depending on dissipation model
+        U_node = get_node_vars(U, equations, dg, i, j)
+
+        # Ub = UT * V
+        # Ub[j] += ∑_i UT[j,i] * V[i] = ∑_i U[i,j] * V[i]
+        set_node_vars!(element_cache.U, U_node, equations, dg, i, j, element)
+
+        S_node = get_node_vars(S, equations, dg, i, j)
+        multiply_add_to_node_vars!(du, -1.0 / inv_jacobian, S_node, equations, dg, i, j,
+                                   element)
+    end
+
+    return nothing
+end
+
+@inline function lw_volume_kernel_2!(du, u,
+                                     t, dt, tolerances,
+                                     element, mesh::TreeMesh{2},
+                                     nonconservative_terms::False, source_terms,
+                                     equations::RHDEquations2D,
+                                     dg::DGSEM{<:Any, <:Any, <:Any,
+                                               <:Union{TrixiLW.VolumeIntegralFR{TrixiLW.LW},
+                                                       TrixiLW.VolumeIntegralFRShockCapturing{TrixiLW.LW,
+                                                                                      <:Any}}},
+                                     cache, alpha = true)
+    # true * [some floating point value] == [exactly the same floating point value]
+    # This can (hopefully) be optimized away due to constant propagation.
+    @unpack derivative_dhat, derivative_matrix = dg.basis
+    @unpack node_coordinates = cache.elements
+
+    @unpack lw_res_cache, element_cache = cache
+    @unpack cell_arrays = lw_res_cache
+
+    inv_jacobian = cache.elements.inverse_jacobian[element]
+
+    id = Threads.threadid()
+
+    refresh!(arr) = fill!(arr, zero(eltype(u)))
+
+    f, g, ft, gt, F, G, ut, utt, U, up, um, S = cell_arrays[id]
+    refresh!.((ut, utt, ft, gt))
+
+    scaling_cache = create_scaling_cache(equations, 2)
+    @unpack scaling_arrays = scaling_cache
+    um_old, up_old = scaling_arrays[id]
+
+    for j in eachnode(dg), i in eachnode(dg)
+        u_node = get_node_vars(u, equations, dg, i, j, element)
+
+        flux1, flux2 = fluxes(u_node, equations)
+
+        set_node_vars!(f, flux1, equations, dg, i, j)
+        set_node_vars!(F, flux1, equations, dg, i, j)
+        set_node_vars!(g, flux2, equations, dg, i, j)
+        set_node_vars!(G, flux2, equations, dg, i, j)
+
+        for ii in eachnode(dg)
+            # ut              += -lam * D * f for each variable
+            # i.e.,  ut[ii,j] += -lam * Dm[ii,i] f[i,j] (sum over i)
+            multiply_add_to_node_vars!(ut, derivative_matrix[ii, i], flux1, equations,
+                                       dg, ii, j)
+        end
+
+        for jj in eachnode(dg)
+            # C += -lam*g*Dm' for each variable
+            # C[i,jj] += -lam*g[i,j]*Dm[jj,j] (sum over j)
+            multiply_add_to_node_vars!(ut, derivative_matrix[jj, j], flux2, equations,
+                                       dg, i, jj)
+        end
+
+        set_node_vars!(um, u_node, equations, dg, i, j)
+        set_node_vars!(up, u_node, equations, dg, i, j)
+        set_node_vars!(U, u_node, equations, dg, i, j)
+    end
+
+    # Scale ut
+    for j in eachnode(dg), i in eachnode(dg)
+        # inv_jacobian = inverse_jacobian[i,j,element]
+        for v in eachvariable(equations)
+            ut[v, i, j] *= -dt * inv_jacobian
+        end
+    end
+
+    # Add source term contribution to ut and some to S
+    for j in eachnode(dg), i in eachnode(dg)
+        # Add source term contribution to ut
+        x = get_node_coords(node_coordinates, equations, dg, i, j, element)
+        u_node = get_node_vars(u, equations, dg, i, j, element)
+        s_node = calc_source(u_node, x, t, source_terms, equations, dg, cache)
+        set_node_vars!(S, s_node, equations, dg, i, j)
+        multiply_add_to_node_vars!(ut, dt, s_node, equations, dg, i, j) # has no jacobian factor
+    end
+
+    for j in eachnode(dg), i in eachnode(dg)
+        ut_node = get_node_vars(ut, equations, dg, i, j)
+        multiply_add_to_node_vars!(U,
+                                   0.5, ut_node,
+                                   equations, dg, i, j)
+        multiply_add_to_node_vars!(up, 1.0, ut_node, equations, dg, i, j)
+        multiply_add_to_node_vars!(um, -1.0, ut_node, equations, dg, i, j)
+
+        u_node = get_node_vars(u, equations, dg, i, j, element)
+        @views adjust!(equations, up[:, i, j], u_node, dg)
+        @views adjust!(equations, um[:, i, j], u_node, dg)
+
+        um_node = get_node_vars(um, equations, dg, i, j)
+        up_node = get_node_vars(up, equations, dg, i, j)
+        fm, gm = fluxes(um_node, equations)
+        fp, gp = fluxes(up_node, equations)
+
+        multiply_add_to_node_vars!(ft, 0.5, fp, equations, dg, i, j)
+        multiply_add_to_node_vars!(ft, -0.5, fm, equations, dg, i, j)
+        multiply_add_to_node_vars!(gt, 0.5, gp, equations, dg, i, j)
+        multiply_add_to_node_vars!(gt, -0.5, gm, equations, dg, i, j)
+
+        ft_node = get_node_vars(ft, equations, dg, i, j)
+        gt_node = get_node_vars(gt, equations, dg, i, j)
+
+        multiply_add_to_node_vars!(F, 0.5, ft_node, equations, dg, i, j)
+        multiply_add_to_node_vars!(G, 0.5, gt_node, equations, dg, i, j)
+
+        for ii in eachnode(dg)
+            # res              += -lam * D * F for each variable
+            # i.e.,  res[ii,j] += -lam * Dm[ii,i] F[i,j] (sum over i)U_node
+            multiply_add_to_node_vars!(utt, derivative_matrix[ii, i], ft_node,
+                                       equations, dg, ii, j)
+        end
+
+        for jj in eachnode(dg)
+            # C += -lam*g*Dm' for each variable
+            # C[i,jj] += -lam*g[i,j]*Dm[jj,j] (sum over j)
+            multiply_add_to_node_vars!(utt, derivative_matrix[jj, j], gt_node,
+                                       equations, dg, i, jj)
+        end
+    end
+
+    # Apply Jacobian to utt
+    for j in eachnode(dg), i in eachnode(dg)
+        # inv_jacobian = inverse_jacobian[i,j,element]
+        for v in eachvariable(equations)
+            utt[v, i, j] *= -dt * inv_jacobian
+        end
+    end
+
+    # Add source term contribution to utt and some to S
+    for j in eachnode(dg), i in eachnode(dg)
+        # Add source term contribution to ut
+        um_node = get_node_vars(um, equations, dg, i, j)
+        up_node = get_node_vars(up, equations, dg, i, j)
+        x = get_node_coords(node_coordinates, equations, dg, i, j, element)
+        st = calc_source_t_N12(up_node, um_node, x, t, dt, source_terms,
+                               equations, dg, cache)
+        multiply_add_to_node_vars!(S, 0.5, st, equations, dg, i, j)
+        multiply_add_to_node_vars!(utt, dt, st, equations, dg, i, j) # has no jacobian factor
+    end
+
+    up_old .= up
+    um_old .= um
+
+    for j in eachnode(dg), i in eachnode(dg)
+        utt_node = get_node_vars(utt, equations, dg, i, j)
+        multiply_add_to_node_vars!(U, 1.0 / 6.0, utt_node, equations, dg, i, j)
+        multiply_add_to_node_vars!(up, 0.5, utt_node, equations, dg, i, j)
+        multiply_add_to_node_vars!(um, 0.5, utt_node, equations, dg, i, j)
+
+        up_old_node = Trixi.get_node_vars(up_old, equations, dg, i, j)
+        um_old_node = Trixi.get_node_vars(um_old, equations, dg, i, j)
+        @views adjust!(equations, up[:, i, j], up_old_node, dg)
+        @views adjust!(equations, um[:, i, j], um_old_node, dg)
+
+        f_node = get_node_vars(f, equations, dg, i, j)
+        g_node = get_node_vars(g, equations, dg, i, j)
+        u_node = get_node_vars(u, equations, dg, i, j, element)
+        um_node = get_node_vars(um, equations, dg, i, j)
+        up_node = get_node_vars(up, equations, dg, i, j)
+        fm, gm = fluxes(um_node, equations)
+        fp, gp = fluxes(up_node, equations)
+        ftt, gtt = fp - 2.0 * f_node + fm, gp - 2.0 * g_node + gm
+
+        multiply_add_to_node_vars!(F, 1.0 / 6.0, ftt, equations, dg, i, j)
+        multiply_add_to_node_vars!(G, 1.0 / 6.0, gtt, equations, dg, i, j)
+
+        F_node = get_node_vars(F, equations, dg, i, j)
+        G_node = get_node_vars(G, equations, dg, i, j)
+        for ii in eachnode(dg)
+            # res              += -lam * D * F for each variable
+            # i.e.,  res[ii,j] += -lam * Dm[ii,i] F[i,j] (sum over i)U_node
+            multiply_add_to_node_vars!(du, alpha * derivative_dhat[ii, i], F_node,
+                                       equations,
+                                       dg, ii, j, element)
+        end
+
+        for jj in eachnode(dg)
+            # C += -lam*g*Dm' for each variable
+            # C[i,jj] += -lam*g[i,j]*Dm[jj,j] (sum over j)
+            multiply_add_to_node_vars!(du, alpha * derivative_dhat[jj, j], G_node,
+                                       equations,
+                                       dg, i, jj, element)
+        end
+
+        x = get_node_coords(node_coordinates, equations, dg, i, j, element)
+        stt = calc_source_tt_N23(u_node, up_node, um_node, x, t, dt, source_terms,
+                                 equations, dg, cache)
+        multiply_add_to_node_vars!(S, 1.0 / 6.0, stt, equations, dg, i, j)
+
+        # TODO - update to v1.8 and call with @inline
+        # Give u1_ or U depending on dissipation model
+        U_node = get_node_vars(U, equations, dg, i, j)
+
+        # Ub = UT * V
+        # Ub[j] += ∑_i UT[j,i] * V[i] = ∑_i U[i,j] * V[i]
+        set_node_vars!(element_cache.U, U_node, equations, dg, i, j, element)
+        set_node_vars!(element_cache.F, F_node, equations, dg, 1, i, j, element)
+        set_node_vars!(element_cache.F, G_node, equations, dg, 2, i, j, element)
+
+        S_node = get_node_vars(S, equations, dg, i, j)
+        # inv_jacobian = inverse_jacobian[i, j, element]
+        multiply_add_to_node_vars!(du, -1.0 / inv_jacobian, S_node, equations, dg, i, j,
+                                   element)
+    end
+
+    return nothing
+end
+
+@inline function lw_volume_kernel_3!(du, u,
+                                     t, dt, tolerances,
+                                     element, mesh::TreeMesh{2},
+                                     nonconservative_terms::False, source_terms,
+                                     equations::RHDEquations2D,
+                                     dg::DGSEM{<:Any, <:Any, <:Any,
+                                               <:Union{TrixiLW.VolumeIntegralFR{TrixiLW.LW},
+                                                       TrixiLW.VolumeIntegralFRShockCapturing{TrixiLW.LW,
+                                                                                      <:Any}}},
+                                     cache, alpha = true)
+    # true * [some floating point value] == [exactly the same floating point value]
+    # This can (hopefully) be optimized away due to constant propagation.
+    @unpack derivative_dhat, derivative_matrix = dg.basis
+    @unpack node_coordinates = cache.elements
+
+    @unpack lw_res_cache, element_cache = cache
+    @unpack cell_arrays = lw_res_cache
+
+    inv_jacobian = cache.elements.inverse_jacobian[element]
+
+    id = Threads.threadid()
+
+    refresh!(arr) = fill!(arr, zero(eltype(u)))
+
+    f, g, ftilde, gtilde, F, G, ut, utt, uttt, U,
+    up, um, upp, umm, S = cell_arrays[id]
+    refresh!.((ut, utt, uttt))
+
+    scaling_cache = create_scaling_cache(equations, 3)
+    @unpack scaling_arrays = scaling_cache
+    um_old, up_old, umm_old, upp_old = scaling_arrays[id]
+
+    for j in eachnode(dg), i in eachnode(dg)
+       u_node = get_node_vars(u, equations, dg, i, j, element)
+
+       flux1, flux2 = fluxes(u_node, equations)
+
+       set_node_vars!(f, flux1, equations, dg, i, j)
+       set_node_vars!(g, flux2, equations, dg, i, j)
+
+       set_node_vars!(F, flux1, equations, dg, i, j)
+       for ii in eachnode(dg)
+          # ut              += -lam * D * f for each variable
+          # i.e.,  ut[ii,j] += -lam * Dm[ii,i] f[i,j] (sum over i)
+          multiply_add_to_node_vars!(ut, -dt * derivative_matrix[ii, i], flux1,
+             equations, dg, ii, j)
+       end
+
+       set_node_vars!(G, flux2, equations, dg, i, j)
+       for jj in eachnode(dg)
+          # C += -lam*g*Dm' for each variable
+          # C[i,jj] += -lam*g[i,j]*Dm[jj,j] (sum over j)
+          multiply_add_to_node_vars!(ut, -dt * derivative_matrix[jj, j], flux2, equations, dg, i, jj)
+       end
+
+       set_node_vars!(um, u_node, equations, dg, i, j)
+       set_node_vars!(up, u_node, equations, dg, i, j)
+       set_node_vars!(umm, u_node, equations, dg, i, j)
+       set_node_vars!(upp, u_node, equations, dg, i, j)
+       set_node_vars!(U, u_node, equations, dg, i, j)
+    end
+    # Scale ut
+    for j in eachnode(dg), i in eachnode(dg)
+       for v in eachvariable(equations)
+          ut[v, i, j] *= inv_jacobian
+       end
+    end
+
+    # Add source term contribution to ut and some to S
+    for j in eachnode(dg), i in eachnode(dg)
+       # Add source term contribution to ut
+       x = get_node_coords(node_coordinates, equations, dg, i, j, element)
+       u_node = get_node_vars(u, equations, dg, i, j, element)
+       s_node = calc_source(u_node, x, t, source_terms, equations, dg, cache)
+       set_node_vars!(S, s_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(ut, dt, s_node, equations, dg, i, j) # has no jacobian factor
+    end
+
+    for j in eachnode(dg), i in eachnode(dg)
+       ut_node = get_node_vars(ut, equations, dg, i, j)
+       multiply_add_to_node_vars!(U, 0.5, ut_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(up, 1.0, ut_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(um, -1.0, ut_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(umm, -2.0, ut_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(upp, 2.0, ut_node, equations, dg, i, j)
+       u_node = get_node_vars(u, equations, dg, i, j, element)
+       @views adjust!(equations, up[:, i, j], u_node, dg)
+       @views adjust!(equations, um[:, i, j], u_node, dg)
+       @views adjust!(equations, upp[:, i, j], u_node, dg)
+       @views adjust!(equations, umm[:, i, j], u_node, dg)
+
+       um_node = get_node_vars(um, equations, dg, i, j)
+       up_node = get_node_vars(up, equations, dg, i, j)
+       umm_node = get_node_vars(umm, equations, dg, i, j)
+       upp_node = get_node_vars(upp, equations, dg, i, j)
+       fm, gm = fluxes(um_node, equations)
+       fp, gp = fluxes(up_node, equations)
+       fmm, gmm = fluxes(umm_node, equations)
+       fpp, gpp = fluxes(upp_node, equations)
+
+       ft = 1.0 / 12.0 * (-fpp + 8.0 * fp - 8.0 * fm + fmm)
+       gt = 1.0 / 12.0 * (-gpp + 8.0 * gp - 8.0 * gm + gmm)
+
+       multiply_add_to_node_vars!(F, 0.5, ft, equations, dg, i, j)
+       multiply_add_to_node_vars!(G, 0.5, gt, equations, dg, i, j)
+       for ii in eachnode(dg)
+          # res              += -lam * D * F for each variable
+          # i.e.,  res[ii,j] += -lam * Dm[ii,i] F[i,j] (sum over i)
+          multiply_add_to_node_vars!(utt, -dt * derivative_matrix[ii, i], ft, equations, dg, ii, j)
+       end
+
+       for jj in eachnode(dg)
+          # C += -lam*g*Dm' for each variable
+          # C[i,jj] += -lam*g[i,j]*Dm[jj,j] (sum over j)
+          multiply_add_to_node_vars!(utt, -dt * derivative_matrix[jj, j], gt, equations, dg, i, jj)
+       end
+    end
+
+    # Apply Jacobian to utt
+    for j in eachnode(dg), i in eachnode(dg)
+       # inv_jacobian = inverse_jacobian[i,j,element]
+       for v in eachvariable(equations)
+          utt[v, i, j] *= inv_jacobian
+       end
+    end
+
+    # Add source term contribution to utt and some to S
+    for j in eachnode(dg), i in eachnode(dg)
+       # Add source term contribution to ut
+       u_node = get_node_vars(u, equations, dg, i, j, element)
+       um_node = get_node_vars(um, equations, dg, i, j)
+       umm_node = get_node_vars(umm, equations, dg, i, j)
+       up_node = get_node_vars(up, equations, dg, i, j)
+       upp_node = get_node_vars(upp, equations, dg, i, j)
+       x = get_node_coords(node_coordinates, equations, dg, i, j, element)
+       st = calc_source_t_N34(u_node, up_node, upp_node, um_node, umm_node,
+          x, t, dt, source_terms,
+          equations, dg, cache)
+       multiply_add_to_node_vars!(S, 0.5, st, equations, dg, i, j)
+       multiply_add_to_node_vars!(utt, dt, st, equations, dg, i, j) # has no jacobian factor
+    end
+
+    up_old .= up
+    um_old .= um
+    upp_old .= upp
+    umm_old .= umm
+
+    for j in eachnode(dg), i in eachnode(dg)
+       utt_node = get_node_vars(utt, equations, dg, i, j)
+       multiply_add_to_node_vars!(U, 1.0 / 6.0, utt_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(up, 0.5, utt_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(um, 0.5, utt_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(upp, 2.0, utt_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(umm, 2.0, utt_node, equations, dg, i, j)
+
+       up_old_node = Trixi.get_node_vars(up_old, equations, dg, i, j)
+       um_old_node = Trixi.get_node_vars(um_old, equations, dg, i, j)
+       upp_old_node = Trixi.get_node_vars(upp_old, equations, dg, i, j)
+       umm_old_node = Trixi.get_node_vars(umm_old, equations, dg, i, j)
+       @views adjust!(equations, up[:, i, j], up_old_node, dg)
+       @views adjust!(equations, um[:, i, j], um_old_node, dg)
+       @views adjust!(equations, upp[:, i, j], upp_old_node, dg)
+       @views adjust!(equations, umm[:, i, j], umm_old_node, dg)
+
+       f_node = get_node_vars(f, equations, dg, i, j)
+       g_node = get_node_vars(g, equations, dg, i, j)
+       um_node = get_node_vars(um, equations, dg, i, j)
+       up_node = get_node_vars(up, equations, dg, i, j)
+       fm, gm = fluxes(um_node, equations)
+       fp, gp = fluxes(up_node, equations)
+       ftt, gtt = fp - 2.0 * f_node + fm, gp - 2.0 * g_node + gm
+
+       multiply_add_to_node_vars!(F, 1.0 / 6.0, ftt, equations, dg, i, j)
+       multiply_add_to_node_vars!(G, 1.0 / 6.0, gtt, equations, dg, i, j)
+
+       for ii in eachnode(dg)
+          # res              += -lam * D * F for each variable
+          # i.e.,  res[ii,j] += -lam * Dm[ii,i] F[i,j] (sum over i)
+          multiply_add_to_node_vars!(uttt, -dt * derivative_matrix[ii, i], ftt, equations, dg, ii, j)
+       end
+
+       for jj in eachnode(dg)
+          # C += -lam*g*Dm' for each variable
+          # C[i,jj] += -lam*g[i,j]*Dm[jj,j] (sum over j)
+          multiply_add_to_node_vars!(uttt, -dt * derivative_matrix[jj, j], gtt, equations, dg, i, jj)
+       end
+    end
+
+    # Apply Jacobian to uttt
+    for j in eachnode(dg), i in eachnode(dg)
+       # inv_jacobian = inverse_jacobian[i,j,element]
+       for v in eachvariable(equations)
+          uttt[v, i, j] *= inv_jacobian
+       end
+    end
+
+    # Add source term contribution to uttt and some to S
+    for j in eachnode(dg), i in eachnode(dg)
+       # Add source term contribution to ut
+       u_node = get_node_vars(u, equations, dg, i, j, element)
+       um_node = get_node_vars(um, equations, dg, i, j)
+       up_node = get_node_vars(up, equations, dg, i, j)
+       x = get_node_coords(node_coordinates, equations, dg, i, j, element)
+       stt = calc_source_tt_N23(u_node, up_node, um_node, x, t, dt, source_terms,
+          equations, dg, cache)
+       multiply_add_to_node_vars!(S, 1.0 / 6.0, stt, equations, dg, i, j)
+       multiply_add_to_node_vars!(uttt, dt, stt, equations, dg, i, j) # has no jacobian factor
+    end
+
+    up_old .= up
+    um_old .= um
+    upp_old .= upp
+    umm_old .= umm
+
+    for j in eachnode(dg), i in eachnode(dg)
+       uttt_node = get_node_vars(uttt, equations, dg, i, j)
+       multiply_add_to_node_vars!(U, 1.0 / 24.0, uttt_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(um, -1.0 / 6.0, uttt_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(up, 1.0 / 6.0, uttt_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(umm, -4.0 / 3.0, uttt_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(upp, 4.0 / 3.0, uttt_node, equations, dg, i, j)
+
+       up_old_node = Trixi.get_node_vars(up_old, equations, dg, i, j)
+       um_old_node = Trixi.get_node_vars(um_old, equations, dg, i, j)
+       upp_old_node = Trixi.get_node_vars(upp_old, equations, dg, i, j)
+       umm_old_node = Trixi.get_node_vars(umm_old, equations, dg, i, j)
+       @views adjust!(equations, up[:, i, j], up_old_node, dg)
+       @views adjust!(equations, um[:, i, j], um_old_node, dg)
+       @views adjust!(equations, upp[:, i, j], upp_old_node, dg)
+       @views adjust!(equations, umm[:, i, j], umm_old_node, dg)
+
+       um_node = get_node_vars(um, equations, dg, i, j)
+       up_node = get_node_vars(up, equations, dg, i, j)
+       umm_node = get_node_vars(umm, equations, dg, i, j)
+       upp_node = get_node_vars(upp, equations, dg, i, j)
+
+       fm, gm = fluxes(um_node, equations)
+       fp, gp = fluxes(up_node, equations)
+       fmm, gmm = fluxes(umm_node, equations)
+       fpp, gpp = fluxes(upp_node, equations)
+       fttt = 0.5 * (fpp - 2.0 * fp + 2.0 * fm - fmm)
+       multiply_add_to_node_vars!(F, 1.0 / 24.0, fttt, equations, dg, i, j)
+       gttt = 0.5 * (gpp - 2.0 * gp + 2.0 * gm - gmm)
+       multiply_add_to_node_vars!(G, 1.0 / 24.0, gttt, equations, dg, i, j)
+
+       F_node = get_node_vars(F, equations, dg, i, j)
+       G_node = get_node_vars(G, equations, dg, i, j)
+       for ii in eachnode(dg)
+          # res              += -lam * D * F for each variable
+          # i.e.,  res[ii,j] += -lam * Dm[ii,i] F[i,j] (sum over i)U_node
+          multiply_add_to_node_vars!(du, alpha * derivative_dhat[ii, i], F_node, equations, dg, ii, j, element)
+       end
+
+       for jj in eachnode(dg)
+          # C += -lam*g*Dm' for each variable
+          # C[i,jj] += -lam*g[i,j]*Dm[jj,j] (sum over j)
+          multiply_add_to_node_vars!(du, alpha * derivative_dhat[jj, j], G_node, equations, dg, i, jj, element)
+       end
+
+       u_node = get_node_vars(u, equations, dg, i, j, element)
+       x = get_node_coords(node_coordinates, equations, dg, i, j, element)
+       # TODO - BIG BIG BUG. Incorrect ordering of arguments.
+       # Check all source terms if they have this bug
+       sttt = calc_source_ttt_N34(u_node, up_node, upp_node, upp_node, umm_node,
+          x, t, dt, source_terms,
+          equations, dg, cache)
+       multiply_add_to_node_vars!(S, 1.0 / 24.0, sttt, equations, dg, i, j)
+
+       # TODO - update to v1.8 and call with @inline
+       # Give u1_ or U depending on dissipation model
+       U_node = get_node_vars(U, equations, dg, i, j)
+
+       # Ub = UT * V
+       # Ub[j] += ∑_i UT[j,i] * V[i] = ∑_i U[i,j] * V[i]
+       set_node_vars!(element_cache.U, U_node, equations, dg, i, j, element)
+       set_node_vars!(element_cache.F, F_node, equations, dg, 1, i, j, element)
+       set_node_vars!(element_cache.F, G_node, equations, dg, 2, i, j, element)
+
+       S_node = get_node_vars(S, equations, dg, i, j)
+       # inv_jacobian = inverse_jacobian[i, j, element]
+       multiply_add_to_node_vars!(du, -1.0 / inv_jacobian, S_node, equations, dg,
+          i, j, element)
+    end
+
+    return nothing
+ end
+
+@inline function lw_volume_kernel_4!(du, u,
+                                     t, dt, tolerances,
+                                     element, mesh::TreeMesh{2},
+                                     nonconservative_terms::False,
+                                     source_terms, equations::RHDEquations2D,
+                                     dg::DGSEM{<:Any, <:Any, <:Any,
+                                               <:Union{TrixiLW.VolumeIntegralFR{TrixiLW.LW},
+                                                       TrixiLW.VolumeIntegralFRShockCapturing{TrixiLW.LW,
+                                                                                      <:Any}}},
+                                     cache,
+                                     alpha = true)
+    # true * [some floating point value] == [exactly the same floating point value]
+    # This can (hopefully) be optimized away due to constant propagation.
+    @unpack derivative_dhat, derivative_matrix = dg.basis
+    @unpack node_coordinates = cache.elements
+
+    @unpack lw_res_cache, element_cache = cache
+    @unpack cell_arrays = lw_res_cache
+
+    inv_jacobian = cache.elements.inverse_jacobian[element]
+
+    id = Threads.threadid()
+
+    refresh!(arr) = fill!(arr, zero(eltype(u)))
+
+    f, g, F_cell, G_cell, ut, utt, uttt, utttt, U_cell, up, um, upp, umm, S,
+    u_np1, u_np1_low = cell_arrays[id]
+    refresh!.((ut, utt, uttt, utttt))
+
+    scaling_cache = create_scaling_cache(equations, 4)
+    @unpack scaling_arrays = scaling_cache
+    um_old, up_old, umm_old, upp_old = scaling_arrays[id]
+
+    for j in eachnode(dg), i in eachnode(dg)
+       u_node = get_node_vars(u, equations, dg, i, j, element)
+
+       flux1, flux2 = fluxes(u_node, equations)
+
+       set_node_vars!(f, flux1, equations, dg, i, j)
+       set_node_vars!(g, flux2, equations, dg, i, j)
+
+       set_node_vars!(F_cell, flux1, equations, dg, i, j)
+       for ii in eachnode(dg)
+          # ut              += -lam * D * f for each variable
+          # i.e.,  ut[ii,j] += -lam * Dm[ii,i] f[i,j] (sum over i)
+          multiply_add_to_node_vars!(ut, -dt * derivative_matrix[ii, i], flux1, equations, dg, ii, j)
+       end
+
+       set_node_vars!(G_cell, flux2, equations, dg, i, j)
+       for jj in eachnode(dg)
+          # C += -lam*g*Dm' for each variable
+          # C[i,jj] += -lam*g[i,j]*Dm[jj,j] (sum over j)
+          multiply_add_to_node_vars!(ut, -dt * derivative_matrix[jj, j], flux2, equations, dg, i, jj)
+       end
+
+       set_node_vars!(u_np1, u_node, equations, dg, i, j)
+       set_node_vars!(u_np1_low, u_node, equations, dg, i, j)
+
+       set_node_vars!(um, u_node, equations, dg, i, j)
+       set_node_vars!(up, u_node, equations, dg, i, j)
+       set_node_vars!(umm, u_node, equations, dg, i, j)
+       set_node_vars!(upp, u_node, equations, dg, i, j)
+       set_node_vars!(U_cell, u_node, equations, dg, i, j)
+    end
+    # Scale ut
+    for j in eachnode(dg), i in eachnode(dg)
+       # inv_jacobian = inverse_jacobian[i,j,element]
+       for v in eachvariable(equations)
+          ut[v, i, j] *= inv_jacobian
+       end
+    end
+
+    # Add source term contribution to ut and some to S
+    for j in eachnode(dg), i in eachnode(dg)
+       # Add source term contribution to ut
+       x = get_node_coords(node_coordinates, equations, dg, i, j, element)
+       u_node = get_node_vars(u, equations, dg, i, j, element)
+       s_node = calc_source(u_node, x, t, source_terms, equations, dg, cache)
+       set_node_vars!(S, s_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(ut, dt, s_node, equations, dg, i, j) # has no jacobian factor
+    end
+
+    for j in eachnode(dg), i in eachnode(dg)
+       ut_node = get_node_vars(ut, equations, dg, i, j)
+       multiply_add_to_node_vars!(U_cell, 0.5, ut_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(up, 1.0, ut_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(um, -1.0, ut_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(umm, -2.0, ut_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(upp, 2.0, ut_node, equations, dg, i, j)
+
+       u_node = Trixi.get_node_vars(u, equations, dg, i, j, element)
+       @views adjust!(equations, up[:, i, j], u_node, dg)
+       @views adjust!(equations, um[:, i, j], u_node, dg)
+       @views adjust!(equations, upp[:, i, j], u_node, dg)
+       @views adjust!(equations, umm[:, i, j], u_node, dg)
+
+       um_node = get_node_vars(um, equations, dg, i, j)
+       up_node = get_node_vars(up, equations, dg, i, j)
+       umm_node = get_node_vars(umm, equations, dg, i, j)
+       upp_node = get_node_vars(upp, equations, dg, i, j)
+       fm, gm = fluxes(um_node, equations)
+       fp, gp = fluxes(up_node, equations)
+       fmm, gmm = fluxes(umm_node, equations)
+       fpp, gpp = fluxes(upp_node, equations)
+
+       f_t = 1.0 / 12.0 * (-fpp + 8.0 * fp - 8.0 * fm + fmm)
+       g_t = 1.0 / 12.0 * (-gpp + 8.0 * gp - 8.0 * gm + gmm)
+
+       multiply_add_to_node_vars!(F_cell, 0.5, f_t, equations, dg, i, j)
+       multiply_add_to_node_vars!(G_cell, 0.5, g_t, equations, dg, i, j)
+       for ii in eachnode(dg)
+          # res              += -lam * D * F for each variable
+          # i.e.,  res[ii,j] += -lam * Dm[ii,i] F[i,j] (sum over i)
+          multiply_add_to_node_vars!(utt, -dt * derivative_matrix[ii, i], f_t, equations, dg, ii, j)
+       end
+
+       for jj in eachnode(dg)
+          # C += -lam*g*Dm' for each variable
+          # C[i,jj] += -lam*g[i,j]*Dm[jj,j] (sum over j)
+          multiply_add_to_node_vars!(utt, -dt * derivative_matrix[jj, j], g_t, equations, dg, i, jj)
+       end
+    end
+
+    # Apply Jacobian to utt
+    for j in eachnode(dg), i in eachnode(dg)
+       # inv_jacobian = inverse_jacobian[i,j,element]
+       for v in eachvariable(equations)
+          utt[v, i, j] *= inv_jacobian
+       end
+    end
+
+    # Add source term contribution to utt and some to S
+    for j in eachnode(dg), i in eachnode(dg)
+       # Add source term contribution to ut
+       u_node = get_node_vars(u, equations, dg, i, j, element)
+       um_node = get_node_vars(um, equations, dg, i, j)
+       umm_node = get_node_vars(umm, equations, dg, i, j)
+       up_node = get_node_vars(up, equations, dg, i, j)
+       upp_node = get_node_vars(upp, equations, dg, i, j)
+       x = get_node_coords(node_coordinates, equations, dg, i, j, element)
+       st = calc_source_t_N34(u_node, up_node, upp_node, um_node, umm_node,
+          x, t, dt, source_terms,
+          equations, dg, cache)
+       multiply_add_to_node_vars!(S, 0.5, st, equations, dg, i, j)
+       multiply_add_to_node_vars!(utt, dt, st, equations, dg, i, j) # has no jacobian factor
+    end
+
+    up_old .= up
+    um_old .= um
+    upp_old .= upp
+    umm_old .= umm
+
+    for j in eachnode(dg), i in eachnode(dg)
+       utt_node = get_node_vars(utt, equations, dg, i, j)
+       multiply_add_to_node_vars!(U_cell, 1.0 / 6.0, utt_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(up, 0.5, utt_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(um, 0.5, utt_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(upp, 2.0, utt_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(umm, 2.0, utt_node, equations, dg, i, j)
+
+       up_old_node = Trixi.get_node_vars(up_old, equations, dg, i, j)
+       um_old_node = Trixi.get_node_vars(um_old, equations, dg, i, j)
+       upp_old_node = Trixi.get_node_vars(upp_old, equations, dg, i, j)
+       umm_old_node = Trixi.get_node_vars(umm_old, equations, dg, i, j)
+       @views adjust!(equations, up[:, i, j], up_old_node, dg)
+       @views adjust!(equations, um[:, i, j], um_old_node, dg)
+       @views adjust!(equations, upp[:, i, j], upp_old_node, dg)
+       @views adjust!(equations, umm[:, i, j], umm_old_node, dg)
+
+       f_node, g_node = get_node_vars(f, equations, dg, i, j), get_node_vars(g, equations, dg, i, j)
+       um_node = get_node_vars(um, equations, dg, i, j)
+       up_node = get_node_vars(up, equations, dg, i, j)
+       umm_node = get_node_vars(umm, equations, dg, i, j)
+       upp_node = get_node_vars(upp, equations, dg, i, j)
+       fm, gm = fluxes(um_node, equations)
+       fp, gp = fluxes(up_node, equations)
+       fmm, gmm = fluxes(umm_node, equations)
+       fpp, gpp = fluxes(upp_node, equations)
+       f_tt = (1.0 / 12.0) * (-fpp + 16.0 * fp - 30.0 * f_node + 16.0 * fm - fmm)
+       g_tt = (1.0 / 12.0) * (-gpp + 16.0 * gp - 30.0 * g_node + 16.0 * gm - gmm)
+
+       multiply_add_to_node_vars!(F_cell, 1.0 / 6.0, f_tt, equations, dg, i, j)
+       multiply_add_to_node_vars!(G_cell, 1.0 / 6.0, g_tt, equations, dg, i, j)
+
+       for ii in eachnode(dg)
+          # res              += -lam * D * F for each variable
+          # i.e.,  res[ii,j] += -lam * Dm[ii,i] F[i,j] (sum over i)
+          multiply_add_to_node_vars!(uttt, -dt * derivative_matrix[ii, i], f_tt, equations, dg, ii, j)
+       end
+
+       for jj in eachnode(dg)
+          # C += -lam*g*Dm' for each variable
+          # C[i,jj] += -lam*g[i,j]*Dm[jj,j] (sum over j)
+          multiply_add_to_node_vars!(uttt, -dt * derivative_matrix[jj, j], g_tt, equations, dg, i, jj)
+       end
+    end
+
+    # Apply Jacobian to uttt
+    for j in eachnode(dg), i in eachnode(dg)
+       # inv_jacobian = inverse_jacobian[i,j,element]
+       for v in eachvariable(equations)
+          uttt[v, i, j] *= inv_jacobian
+       end
+    end
+
+    # Add source term contribution to uttt and some to S
+    for j in eachnode(dg), i in eachnode(dg)
+       # Add source term contribution to ut
+       u_node = get_node_vars(u, equations, dg, i, j, element)
+       um_node = get_node_vars(um, equations, dg, i, j)
+       up_node = get_node_vars(up, equations, dg, i, j)
+       x = get_node_coords(node_coordinates, equations, dg, i, j, element)
+       stt = calc_source_tt_N23(u_node, up_node, um_node, x, t, dt, source_terms,
+          equations, dg, cache)
+       multiply_add_to_node_vars!(S, 1.0 / 6.0, stt, equations, dg, i, j)
+       multiply_add_to_node_vars!(uttt, dt, stt, equations, dg, i, j) # has no jacobian factor
+    end
+
+    up_old .= up
+    um_old .= um
+    upp_old .= upp
+    umm_old .= umm
+
+    for j in eachnode(dg), i in eachnode(dg)
+       uttt_node = get_node_vars(uttt, equations, dg, i, j)
+       multiply_add_to_node_vars!(U_cell, 1.0 / 24.0, uttt_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(um, -1.0 / 6.0, uttt_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(up, 1.0 / 6.0, uttt_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(umm, -4.0 / 3.0, uttt_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(upp, 4.0 / 3.0, uttt_node, equations, dg, i, j)
+
+       up_old_node = Trixi.get_node_vars(up_old, equations, dg, i, j)
+       um_old_node = Trixi.get_node_vars(um_old, equations, dg, i, j)
+       upp_old_node = Trixi.get_node_vars(upp_old, equations, dg, i, j)
+       umm_old_node = Trixi.get_node_vars(umm_old, equations, dg, i, j)
+       @views adjust!(equations, up[:, i, j], up_old_node, dg)
+       @views adjust!(equations, um[:, i, j], um_old_node, dg)
+       @views adjust!(equations, upp[:, i, j], upp_old_node, dg)
+       @views adjust!(equations, umm[:, i, j], umm_old_node, dg)
+
+       um_node = get_node_vars(um, equations, dg, i, j)
+       up_node = get_node_vars(up, equations, dg, i, j)
+       umm_node = get_node_vars(umm, equations, dg, i, j)
+       upp_node = get_node_vars(upp, equations, dg, i, j)
+
+       fm, gm = fluxes(um_node, equations)
+       fp, gp = fluxes(up_node, equations)
+       fmm, gmm = fluxes(umm_node, equations)
+       fpp, gpp = fluxes(upp_node, equations)
+       fttt = 0.5 * (fpp - 2.0 * fp + 2.0 * fm - fmm)
+       multiply_add_to_node_vars!(F_cell, 1.0 / 24.0, fttt, equations, dg, i, j)
+       gttt = 0.5 * (gpp - 2.0 * gp + 2.0 * gm - gmm)
+       multiply_add_to_node_vars!(G_cell, 1.0 / 24.0, gttt, equations, dg, i, j)
+
+       for ii in eachnode(dg)
+          # ut              += -lam * D * ft for each variable
+          # i.e.,  ut[ii,j] += -lam * Dm[ii,i] ft[i,j] (sum over i)
+          multiply_add_to_node_vars!(utttt, -dt * derivative_matrix[ii, i], fttt, equations, dg, ii, j)
+       end
+       for jj in eachnode(dg)
+          # C += -lam*gt*Dm' for each variable
+          # C[i,jj] += -lam*gt[i,j]*Dm[jj,j] (sum over j)
+          multiply_add_to_node_vars!(utttt, -dt * derivative_matrix[jj, j], gttt, equations, dg, i, jj)
+       end
+    end
+
+    # Apply jacobian on utttt
+    for j in eachnode(dg), i in eachnode(dg)
+       # inv_jacobian = inverse_jacobian[i,j,element]
+       for v in eachvariable(equations)
+          utttt[v, i, j] *= inv_jacobian
+       end
+    end
+
+    # Add source term contribution to utttt and some to S
+    for j in eachnode(dg), i in eachnode(dg)
+       # Add source term contribution to ut
+       u_node = get_node_vars(u, equations, dg, i, j, element)
+       um_node = get_node_vars(um, equations, dg, i, j)
+       umm_node = get_node_vars(umm, equations, dg, i, j)
+       up_node = get_node_vars(up, equations, dg, i, j)
+       upp_node = get_node_vars(upp, equations, dg, i, j)
+       x = get_node_coords(node_coordinates, equations, dg, i, j, element)
+       sttt = calc_source_ttt_N34(u_node, up_node, upp_node, um_node, umm_node,
+          x, t, dt, source_terms,
+          equations, dg, cache)
+       multiply_add_to_node_vars!(S, 1.0 / 24.0, sttt, equations, dg, i, j)
+       multiply_add_to_node_vars!(utttt, dt, sttt, equations, dg, i, j) # has no jacobian factor
+    end
+
+    up_old .= up
+    um_old .= um
+    upp_old .= upp
+    umm_old .= umm
+
+    for j in eachnode(dg), i in eachnode(dg)
+       utttt_node = get_node_vars(utttt, equations, dg, i, j)
+       multiply_add_to_node_vars!(U_cell, 1.0 / 120.0, utttt_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(um, 1.0 / 24.0, utttt_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(up, 1.0 / 24.0, utttt_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(umm, 2.0 / 3.0, utttt_node, equations, dg, i, j)
+       multiply_add_to_node_vars!(upp, 2.0 / 3.0, utttt_node, equations, dg, i, j)
+
+       up_old_node = Trixi.get_node_vars(up_old, equations, dg, i, j)
+       um_old_node = Trixi.get_node_vars(um_old, equations, dg, i, j)
+       upp_old_node = Trixi.get_node_vars(upp_old, equations, dg, i, j)
+       umm_old_node = Trixi.get_node_vars(umm_old, equations, dg, i, j)
+       @views adjust!(equations, up[:, i, j], up_old_node, dg)
+       @views adjust!(equations, um[:, i, j], um_old_node, dg)
+       @views adjust!(equations, upp[:, i, j], upp_old_node, dg)
+       @views adjust!(equations, umm[:, i, j], umm_old_node, dg)
+
+       f_node = get_node_vars(f, equations, dg, i, j)
+       g_node = get_node_vars(g, equations, dg, i, j)
+       um_node = get_node_vars(um, equations, dg, i, j)
+       up_node = get_node_vars(up, equations, dg, i, j)
+       umm_node = get_node_vars(umm, equations, dg, i, j)
+       upp_node = get_node_vars(upp, equations, dg, i, j)
+       fm, gm = fluxes(um_node, equations)
+       fp, gp = fluxes(up_node, equations)
+       fmm, gmm = fluxes(umm_node, equations)
+       fpp, gpp = fluxes(upp_node, equations)
+
+       # Updating u_np1_low here
+       F_ = get_node_vars(F_cell, equations, dg, i, j)
+       G_ = get_node_vars(G_cell, equations, dg, i, j)
+
+       for ii in eachnode(dg)
+          # res              += -lam * D * F for each variable
+          # i.e.,  res[ii,j] += -lam * Dm[ii,i] F[i,j] (sum over i)U_node
+          multiply_add_to_node_vars!(u_np1_low, -dt * inv_jacobian * derivative_matrix[ii, i],
+             F_, equations, dg, ii, j)
+       end
+
+       for jj in eachnode(dg)
+          # C += -lam*g*Dm' for each variable
+          # C[i,jj] += -lam*g[i,j]*Dm[jj,j] (sum over j)
+          multiply_add_to_node_vars!(u_np1_low, -dt * inv_jacobian * derivative_matrix[jj, j],
+             G_, equations, dg, i, jj)
+       end
+
+       # UPDATING u_np1_low ENDS!!!
+
+       ftttt = 0.5 * (fpp - 4.0 * fp + 6.0 * f_node - 4.0 * fm + fmm)
+       gtttt = 0.5 * (gpp - 4.0 * gp + 6.0 * g_node - 4.0 * gm + gmm)
+       multiply_add_to_node_vars!(F_cell, 1.0 / 120.0, ftttt, equations, dg, i, j)
+       multiply_add_to_node_vars!(G_cell, 1.0 / 120.0, gtttt, equations, dg, i, j)
+
+       F_node = get_node_vars(F_cell, equations, dg, i, j)
+       G_node = get_node_vars(G_cell, equations, dg, i, j)
+
+       for ii in eachnode(dg)
+          # res              += -lam * D * F for each variable
+          # i.e.,  res[ii,j] += -lam * Dm[ii,i] F[i,j] (sum over i)U_node
+          multiply_add_to_node_vars!(du, alpha * derivative_dhat[ii, i], F_node, equations, dg, ii, j, element)
+
+          multiply_add_to_node_vars!(u_np1, -dt * inv_jacobian * derivative_matrix[ii, i],
+             F_node, equations, dg, ii, j)
+       end
+
+       for jj in eachnode(dg)
+          # C += -lam*g*Dm' for each variable
+          # C[i,jj] += -lam*g[i,j]*Dm[jj,j] (sum over j)
+          multiply_add_to_node_vars!(du, alpha * derivative_dhat[jj, j], G_node, equations, dg, i, jj, element)
+          multiply_add_to_node_vars!(u_np1, -dt * inv_jacobian * derivative_matrix[jj, j],
+             G_node, equations, dg, i, jj)
+       end
+
+       u_node = get_node_vars(u, equations, dg, i, j, element)
+       x = get_node_coords(node_coordinates, equations, dg, i, j, element)
+       stttt = calc_source_tttt_N4(u_node, up_node, um_node, upp_node, umm_node,
+          x, t, dt, source_terms,
+          equations, dg, cache)
+       multiply_add_to_node_vars!(S, 1.0 / 120.0, stttt, equations, dg, i, j)
+
+       # TODO - update to v1.8 and call with @inline
+       # Give u1_ or U depending on dissipation model
+       U_node = get_node_vars(U_cell, equations, dg, i, j)
+
+       # Ub = UT * V
+       # Ub[j] += ∑_i UT[j,i] * V[i] = ∑_i U[i,j] * V[i]
+       set_node_vars!(element_cache.F, F_node, equations, dg, 1, i, j, element)
+       set_node_vars!(element_cache.F, G_node, equations, dg, 2, i, j, element)
+       set_node_vars!(element_cache.U, U_node, equations, dg, i, j, element)
+
+       S_node = get_node_vars(S, equations, dg, i, j)
+       # inv_jacobian = inverse_jacobian[i, j, element]
+       multiply_add_to_node_vars!(du, -1.0 / inv_jacobian, S_node, equations, dg,
+          i, j, element)
+    end
+
+    @unpack temporal_errors = cache
+    @unpack abstol, reltol = tolerances
+    temporal_errors[element] = zero(dt)
+    for j in eachnode(dg), i in eachnode(dg)
+       u_np1_node = get_node_vars(u_np1, equations, dg, i, j)
+       u_np1_low_node = get_node_vars(u_np1_low, equations, dg, i, j)
+       # u_node = get_node_vars(u, equations, dg, i, j, element)
+       for v in eachvariable(equations)
+          temporal_errors[element] += (
+             (u_np1_node[v] - u_np1_low_node[v])
+             /
+             (abstol + reltol * max(abs(u_np1_node[v]), abs(u_np1_low_node[v])))
+          )^2
+       end
+    end
+    return nothing
+ end

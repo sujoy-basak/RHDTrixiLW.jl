@@ -1,0 +1,16 @@
+name = "RHDTrixiLW"
+uuid = "5d33c4ce-37e1-4b6c-b15d-e4ae4a133495"
+authors = ["Sujoy <sujoybasak42@gmail.com>"]
+version = "0.1.0"
+
+[deps]
+InteractiveUtils = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
+MPI = "da04e1cc-30fd-572f-bb4f-1f8673147195"
+MPIPreferences = "3da0fdf6-3ccc-4f1b-acd9-58baa6c99267"
+Preferences = "21216c6a-2e73-6563-6e65-726566657250"
+Trixi = "a7f1ee26-1774-49b1-8366-f1abc58fbfcb"
+TrixiLW = "448c043f-8f12-4619-bfac-a47248cda7f8"
+
+[extras]
+HDF5 = "f67ccb44-e63f-5c2f-98bd-6dc0ccc4ba2f"
+P4est = "7d669430-f675-4ae7-b43e-fab78ec5a902"
